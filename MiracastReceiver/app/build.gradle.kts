@@ -23,8 +23,8 @@ android {
         applicationId = "com.weekd.miracastreceiver"
         minSdk = 21
         targetSdk = 36
-        versionCode = 30
-        versionName = "1.2.17.1"
+        versionCode = 31
+        versionName = "1.2.18"
         buildConfigField("boolean", "USE_UXPLAY", useUxPlay.toString())
         if (useUxPlay) minSdk = 23
 
