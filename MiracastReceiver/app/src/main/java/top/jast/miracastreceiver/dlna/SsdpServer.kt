@@ -141,14 +141,14 @@ class SsdpServer(
         }
     }
 
-    private fun extractSearchTarget(message: String): String? {
-        // 1.2.9.5：同时按 \r\n 和 \n 切行，原实现只按 \r\n 切，
-        // 只发 \n 的客户端会被误判为无 ST 而不回复。
-        val lines = message.split("\r\n", "\n")
-        for (line in lines) {
-            if (line.trimStart().startsWith("ST:", ignoreCase = true)) {
-                return line.substringAfter(":", "").trim()
-                    .trim('"')
+    internal fun extractSearchTarget(message: String): String? {
+        // 同时按 \r\n 和 \n 切行（fork 1.2.9.5 / 上游 MoonTV 修复）：
+        // 只发 \n 或混用行尾的客户端不能被误判为无 ST 而不回复。
+        for (line in message.lineSequence()) {
+            if (line.isBlank()) break
+            val trimmed = line.trimStart()
+            if (trimmed.startsWith("ST:", ignoreCase = true)) {
+                return trimmed.substring(3).trim().trim('"').ifEmpty { null }
             }
         }
         return null
