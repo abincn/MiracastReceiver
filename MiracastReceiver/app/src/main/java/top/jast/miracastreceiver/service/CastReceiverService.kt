@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import top.jast.miracastreceiver.dlna.isImageUri
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -31,6 +32,7 @@ import top.jast.miracastreceiver.dlna.DlnaMediaRenderer
 import top.jast.miracastreceiver.dlna.SsdpServer
 import top.jast.miracastreceiver.dlna.UpnpHttpServer
 import top.jast.miracastreceiver.miracast.WfdRootHelper
+import top.jast.miracastreceiver.BuildConfig
 import top.jast.miracastreceiver.miracast.WfdServer
 import top.jast.miracastreceiver.miracast.WifiDirectManager
 import top.jast.miracastreceiver.util.AppLanguage
@@ -266,7 +268,7 @@ class CastReceiverService : Service() {
     }
 
     private fun initWfdServer() {
-        wfdServer = WfdServer(this, 7236).apply {
+        wfdServer = WfdServer(this, 7236, uibcEnabled = BuildConfig.UIBC_ENABLED).apply {
             onSenderDisconnected = { wifiDirectManager.disconnectSender() }
             onConnectionRequested = { clientName, clientAddress ->
                 Timber.i("Miracast connection requested: $clientName from $clientAddress")
@@ -342,7 +344,8 @@ class CastReceiverService : Service() {
             val mediaSession = dlnaRenderer.getMediaSessionId()
             mainHandler.post {
                 if (stopping || mediaSession != dlnaRenderer.getMediaSessionId()) return@post
-                val session = PlaybackSessions.begin(this, Source.DLNA) {
+                val transport = if (isImageUri(uri)) PlaybackSessionManager.DLNA_PHOTOS else null
+                val session = PlaybackSessions.begin(this, Source.DLNA, transport) {
                     dlnaRenderer.onPlayerStopped(mediaSession, releaseMedia = true)
                     upnpHttpServer.notifyAvTransportChanged()
                 } ?: return@post
@@ -375,7 +378,19 @@ class CastReceiverService : Service() {
             val intent = Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_STOP).apply {
                 setPackage(packageName)
             }
-            sendDlnaCommand(intent)
+            // Gallery senders often send Stop immediately before the next URI.
+            // The renderer already reports STOPPED. Defer only dismissing the photo.
+            if (isImageUri(dlnaRenderer.getState().uri)) {
+                val mediaSession = dlnaRenderer.getMediaSessionId()
+                mainHandler.postDelayed({
+                    if (!stopping && mediaSession == dlnaRenderer.getMediaSessionId() &&
+                        dlnaRenderer.getState().transportState == DlnaMediaRenderer.TransportState.STOPPED) {
+                        sendDlnaCommand(intent)
+                    }
+                }, 500L)
+            } else {
+                sendDlnaCommand(intent)
+            }
         }
 
         dlnaRenderer.onSeek = { position ->
@@ -553,8 +568,16 @@ class CastReceiverService : Service() {
         googleCastReceiver.start()
 
         // 启动 Windows 无线显示器（Miracast/WFD）
+        // Set the P2P device name before createGroup so the group SSID/probe
+        // responses use the app's display name instead of Android_XXXX.
         // Inject after onGroupCreated: createGroup is asynchronous and can overwrite WFD IE.
-        wifiDirectManager.start()
+        val appContext = applicationContext
+        wfdRootExecutor.execute {
+            runCatching {
+                WfdRootHelper.setDeviceName(appContext, DeviceInfoProvider(appContext).getDeviceName())
+            }
+            mainHandler.post { if (!stopping) wifiDirectManager.start() }
+        }
         mainHandler.postDelayed({
             if (!stopping && ReceiverStatus.miracast == ReceiverStatus.Miracast.CHECKING) {
                 ReceiverStatus.miracast = ReceiverStatus.Miracast.SETUP_FAILED
@@ -565,6 +588,11 @@ class CastReceiverService : Service() {
         updateCastPlus()
 
         Timber.i("All cast services started (AirPlay + DLNA + Miracast/WFD + experimental Google Cast)")
+        if (BuildConfig.DEBUG) {
+            runCatching {
+                Timber.i("EDID check: %s", top.jast.miracastreceiver.miracast.WfdDisplayEdid.toM3Value(this))
+            }.onFailure { Timber.w(it, "EDID check failed") }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -628,7 +656,7 @@ class CastReceiverService : Service() {
             if (!stopping) {
                 val name = DeviceInfoProvider(appContext).getDeviceName()
                 if (!WfdRootHelper.setDeviceName(appContext, name)) {
-                    Timber.w("WFD: could not sync P2P device name via root")
+                    Timber.w("WFD: could not sync P2P device name")
                 }
             }
         }
@@ -636,6 +664,14 @@ class CastReceiverService : Service() {
 
     /** 用户从最近任务里划掉应用时也要断开投屏，否则发送端会以为连接还在。 */
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Android can prune an older player task while a newer one is on screen.
+        val tasks = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        if (runCatching { tasks.appTasks.any {
+                it.taskInfo.topActivity?.className == top.jast.miracastreceiver.ui.PlayerActivity::class.java.name
+            } }.getOrDefault(false)) {
+            Timber.i("Ignoring removed task while a player task is still active")
+            return
+        }
         Timber.i("Task removed, tearing down cast sessions")
         if (initialized) shutdownMiracast()
         super.onTaskRemoved(rootIntent)
